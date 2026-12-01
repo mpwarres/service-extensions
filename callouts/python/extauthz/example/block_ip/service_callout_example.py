@@ -24,11 +24,24 @@ from envoy.service.auth.v3 import external_auth_pb2 as auth_pb2
 from envoy.type.v3 import http_status_pb2
 
 class CalloutServerExample(CalloutServerAuth):
-    """External authorization server implementing IP-based access control."""
+    """External authorization server implementing IP-based access control.
+
+    Attributes:
+        trusted_proxy_hops: Number of trusted proxy IPs appended to the right
+            of the client IP in ``X-Forwarded-For``. Defaults to ``0``, which
+            uses ``request.attributes.source.address`` when populated by Envoy
+            and otherwise falls back to the rightmost ``X-Forwarded-For``
+            entry. Set to ``1`` when deployed behind a Google Cloud External
+            Application Load Balancer (which appends ``<client-ip>, <lb-ip>``)
+            and extracting the client IP from ``X-Forwarded-For``.
+    """
 
     BLOCKED_IP_RANGE = ipaddress.ip_network('10.0.0.0/24')
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, trusted_proxy_hops: int = 0, **kwargs):
+        if trusted_proxy_hops < 0:
+            raise ValueError("trusted_proxy_hops must be non-negative")
+        self.trusted_proxy_hops = trusted_proxy_hops
         super().__init__(*args, **kwargs)
 
     def on_check(self, request: auth_pb2.CheckRequest, context) -> auth_pb2.CheckResponse:
@@ -71,25 +84,74 @@ class CalloutServerExample(CalloutServerAuth):
                 headers=[('x-client-ip-allowed', 'false')]
             )
 
-    def extract_client_ip(self, request: auth_pb2.CheckRequest) -> str:
-        """Extracts the client IP address from the 'x-forwarded-for' header."""
-        # Try to access headers through the header_map structure
-        if hasattr(request.attributes.request.http, 'header_map'):
-            for header in request.attributes.request.http.header_map.headers:
-                if header.key.lower() == 'x-forwarded-for':
-                    # Get the first IP from the X-Forwarded-For list
-                    ips = header.raw_value.decode('utf-8').split(',')
-                    if ips:
-                        return ips[0].strip()
-
-        # Fallback: try to access headers through the dictionary
-        if hasattr(request.attributes.request.http, 'headers'):
-            headers = request.attributes.request.http.headers
-            xff_header = headers.get('x-forwarded-for', '')
-            if xff_header:
-                return xff_header.split(',')[0].strip()
-
+    def _extract_source_address(self, request: auth_pb2.CheckRequest) -> str | None:
+        """Extracts the Envoy-populated downstream peer IP from attributes.source.address."""
+        if (
+            request.HasField('attributes')
+            and request.attributes.HasField('source')
+            and request.attributes.source.HasField('address')
+            and request.attributes.source.address.HasField('socket_address')
+        ):
+            addr = request.attributes.source.address.socket_address.address.strip()
+            if addr:
+                return addr
         return None
+
+    def extract_client_ip(self, request: auth_pb2.CheckRequest) -> str | None:
+        """Extracts the trusted client IP address from the CheckRequest.
+
+        When ``trusted_proxy_hops == 0`` (the default), prefers the
+        non-spoofable Envoy-populated ``attributes.source.address`` if present,
+        and otherwise extracts the rightmost entry of ``X-Forwarded-For``.
+        When ``trusted_proxy_hops > 0``, extracts the entry
+        ``trusted_proxy_hops`` positions to the left of the rightmost
+        ``X-Forwarded-For`` entry (skipping trusted proxy IPs appended on the
+        right).
+        """
+        if self.trusted_proxy_hops == 0:
+            source_ip = self._extract_source_address(request)
+            if source_ip is not None:
+                return source_ip
+
+        xff_entries: list[str] = []
+        if (
+            request.HasField('attributes')
+            and request.attributes.HasField('request')
+            and request.attributes.request.HasField('http')
+        ):
+            http_req = request.attributes.request.http
+            if http_req.HasField('header_map'):
+                for header in http_req.header_map.headers:
+                    if header.key.lower() == 'x-forwarded-for':
+                        if header.raw_value:
+                            try:
+                                raw_str = header.raw_value.decode('utf-8')
+                            except UnicodeDecodeError:
+                                logging.warning(
+                                    "Invalid UTF-8 in x-forwarded-for header"
+                                )
+                                return None
+                            xff_entries.extend(
+                                entry.strip() for entry in raw_str.split(',')
+                            )
+                        elif header.value:
+                            xff_entries.extend(
+                                entry.strip() for entry in header.value.split(',')
+                            )
+
+            if not xff_entries and http_req.headers:
+                for key, value in http_req.headers.items():
+                    if key.lower() == 'x-forwarded-for' and value:
+                        xff_entries.extend(
+                            entry.strip() for entry in value.split(',')
+                        )
+
+        target_index = len(xff_entries) - 1 - self.trusted_proxy_hops
+        if target_index < 0:
+            return None
+
+        client_ip = xff_entries[target_index]
+        return client_ip if client_ip else None
 
     def is_valid_ip(self, ip_str: str) -> bool:
         """Check if the IP address is valid."""
@@ -103,6 +165,11 @@ class CalloutServerExample(CalloutServerAuth):
         """Check if the IP address is in the blocked range."""
         try:
             ip_addr = ipaddress.ip_address(ip_str)
+            if (
+                isinstance(ip_addr, ipaddress.IPv6Address)
+                and ip_addr.ipv4_mapped is not None
+            ):
+                ip_addr = ip_addr.ipv4_mapped
             return ip_addr in self.BLOCKED_IP_RANGE
         except ValueError:
             logging.warning(f"Invalid IP address in is_ip_blocked: {ip_str}")
