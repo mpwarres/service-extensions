@@ -5,8 +5,8 @@ This plugin implements secure cookie-based authentication using HMAC (Hash-based
 ## How It Works
 
 1. **Client IP extraction**: When the proxy receives an HTTP request, the plugin invokes `on_http_request_headers`:
-   - The plugin reads the `X-Forwarded-For` header and extracts the first valid IPv4 address (format: `xxx.xxx.xxx.xxx`).
-   - If no valid IP is found, the request is rejected with a 403 Forbidden response.
+   - The plugin reads the `X-Forwarded-For` header and extracts the second-to-last entry (matching the `[<existing-values>,]<client-ip>,<load-balancer-ip>` format appended by Google Cloud Load Balancers), ignoring earlier client-supplied entries to prevent `X-Forwarded-For` spoofing, and validates that it is an IPv4 address (format: `xxx.xxx.xxx.xxx`).
+   - If the header has fewer than two entries, has an empty trailing entry, or the second-to-last entry is not a valid IPv4 address, the request is rejected with a 403 Forbidden response.
 
 2. **Cookie extraction**: The plugin reads the `Cookie` header and searches for an `Authorization` cookie.
    - If the cookie is missing, the request is rejected with a 403 Forbidden response.
@@ -33,7 +33,7 @@ This plugin implements secure cookie-based authentication using HMAC (Hash-based
 ## Implementation Notes
 
 - **Regex compilation**: Compiles a regex matching IPv4 strings at initialization.
-- **Header parsing**: Extracts the client IP from the `X-Forwarded-For` header and an `Authorization` payload from the `Cookie` header.
+- **Header parsing**: Extracts the client IP from the second-to-last entry of the `X-Forwarded-For` header (as appended by Google Cloud Load Balancers) and an `Authorization` payload from the `Cookie` header. If additional trusted proxies sit in front of the load balancer, adjust the hop offset accordingly.
 - **HMAC validation**: Computes an HMAC-SHA256 hash using OpenSSL on the extracted payload and compares it against the signed hash in the cookie.
 - **Security checks**: Validates both the IP claim in the payload against the request origin, and the expiration claim against the current Unix time.
 
@@ -102,6 +102,13 @@ Derived from [`tests.textpb`](tests.textpb) (test environment time: Tue Dec 31 2
 | **WithInvalidHMACHash** | Rejects the request when the cryptographic signature of the token is incorrect. |
 | **NoCookie** | Rejects the request when the expected cookie header is missing. |
 | **InvalidCookie** | Rejects the request when the cookie format cannot be successfully parsed. |
+| **SpoofedXForwardedForPrepended** | Rejects the request when an attacker prepends a spoofed victim IP in `X-Forwarded-For`. |
+| **SpoofedXForwardedForMultipleHops** | Rejects the request when an attacker prepends multiple spoofed IPs in `X-Forwarded-For`. |
+| **ValidClientIpWithPriorHopsAndWhitespace** | Allows the request when prior proxy IPs and whitespace precede a valid client IP. |
+| **ValidClientIpDirectTwoHops** | Allows the request when `X-Forwarded-For` contains only the client IP and load balancer IP. |
+| **SingleXForwardedForEntry** | Rejects the request when `X-Forwarded-For` contains only a single entry (no load balancer hop). |
+| **TrailingCommaXForwardedFor** | Rejects the request when `X-Forwarded-For` ends with an empty trailing entry. |
+| **SpoofedLeftIpWithInvalidClientIpHop** | Rejects the request when a spoofed IP precedes a non-IP client hop entry. |
 
 ## Available Languages
 

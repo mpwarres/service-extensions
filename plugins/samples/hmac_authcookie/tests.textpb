@@ -157,3 +157,111 @@ test {
     }
   }
 }
+# Attacker prepends victim IP in X-Forwarded-For; second-to-last IP is attacker IP, forbidden request.
+test {
+  name: "SpoofedXForwardedForPrepended"
+  request_headers {
+    input {
+      header { key: "X-Forwarded-For" value: "127.0.0.1,127.0.0.2,35.191.0.1" }
+      header { key: ":path" value: "/somepage/otherpage" }
+      header { key: "Cookie" value: "SomeCookie=SomeValue; Authorization=MTI3LjAuMC4xLDE3MzU3MDA0MDAwMDAwMDAwMDA.MThmNzliYzBhMzA3YzhiMmI4OTFiMTQ0NzNhMmFhNjljYWVkNGVmMzYwY2NiNTRjZTU3YWY0MTczZGMwMGZkNA" }
+    }
+    result {
+      immediate { http_status: 403 details: "" }
+      body { exact: "Access forbidden - invalid client IP.\n" }
+      log { regex: ".*Access forbidden - invalid client IP.$" }
+    }
+  }
+}
+# Attacker prepends multiple spoofed IPs with whitespace; second-to-last IP is attacker IP, forbidden request.
+test {
+  name: "SpoofedXForwardedForMultipleHops"
+  request_headers {
+    input {
+      header { key: "X-Forwarded-For" value: "127.0.0.1, 203.0.113.5, 198.51.100.1, 127.0.0.2, 35.191.0.1" }
+      header { key: ":path" value: "/somepage/otherpage" }
+      header { key: "Cookie" value: "SomeCookie=SomeValue; Authorization=MTI3LjAuMC4xLDE3MzU3MDA0MDAwMDAwMDAwMDA.MThmNzliYzBhMzA3YzhiMmI4OTFiMTQ0NzNhMmFhNjljYWVkNGVmMzYwY2NiNTRjZTU3YWY0MTczZGMwMGZkNA" }
+    }
+    result {
+      immediate { http_status: 403 details: "" }
+      body { exact: "Access forbidden - invalid client IP.\n" }
+      log { regex: ".*Access forbidden - invalid client IP.$" }
+    }
+  }
+}
+# Legitimate client with prior proxy hops and whitespace in X-Forwarded-For, allowed.
+test {
+  name: "ValidClientIpWithPriorHopsAndWhitespace"
+  request_headers {
+    input {
+      header { key: "X-Forwarded-For" value: "203.0.113.5, 198.51.100.1, 127.0.0.1, 35.191.0.1" }
+      header { key: ":path" value: "/somepage/otherpage" }
+      header { key: "Cookie" value: "SomeCookie=SomeValue; Authorization=MTI3LjAuMC4xLDE3MzU3MDA0MDAwMDAwMDAwMDA.MThmNzliYzBhMzA3YzhiMmI4OTFiMTQ0NzNhMmFhNjljYWVkNGVmMzYwY2NiNTRjZTU3YWY0MTczZGMwMGZkNA" }
+    }
+    result {
+      has_header { key: ":path" value: "/somepage/otherpage" }
+    }
+  }
+}
+# Direct client behind load balancer (two entries: client IP and LB IP), allowed.
+test {
+  name: "ValidClientIpDirectTwoHops"
+  request_headers {
+    input {
+      header { key: "X-Forwarded-For" value: "127.0.0.1, 35.191.0.1" }
+      header { key: ":path" value: "/somepage/otherpage" }
+      header { key: "Cookie" value: "SomeCookie=SomeValue; Authorization=MTI3LjAuMC4xLDE3MzU3MDA0MDAwMDAwMDAwMDA.MThmNzliYzBhMzA3YzhiMmI4OTFiMTQ0NzNhMmFhNjljYWVkNGVmMzYwY2NiNTRjZTU3YWY0MTczZGMwMGZkNA" }
+    }
+    result {
+      has_header { key: ":path" value: "/somepage/otherpage" }
+    }
+  }
+}
+# Single entry in X-Forwarded-For (missing load balancer hop), forbidden request.
+test {
+  name: "SingleXForwardedForEntry"
+  request_headers {
+    input {
+      header { key: "X-Forwarded-For" value: "127.0.0.1" }
+      header { key: ":path" value: "/somepage/otherpage" }
+      header { key: "Cookie" value: "SomeCookie=SomeValue; Authorization=MTI3LjAuMC4xLDE3MzU3MDA0MDAwMDAwMDAwMDA.MThmNzliYzBhMzA3YzhiMmI4OTFiMTQ0NzNhMmFhNjljYWVkNGVmMzYwY2NiNTRjZTU3YWY0MTczZGMwMGZkNA" }
+    }
+    result {
+      immediate { http_status: 403 details: "" }
+      body { exact: "Access forbidden - missing client IP.\n" }
+      log { regex: ".*Access forbidden - missing client IP.$" }
+    }
+  }
+}
+# Malformed trailing comma in X-Forwarded-For (empty trailing entry), forbidden request.
+test {
+  name: "TrailingCommaXForwardedFor"
+  request_headers {
+    input {
+      header { key: "X-Forwarded-For" value: "127.0.0.1, " }
+      header { key: ":path" value: "/somepage/otherpage" }
+      header { key: "Cookie" value: "SomeCookie=SomeValue; Authorization=MTI3LjAuMC4xLDE3MzU3MDA0MDAwMDAwMDAwMDA.MThmNzliYzBhMzA3YzhiMmI4OTFiMTQ0NzNhMmFhNjljYWVkNGVmMzYwY2NiNTRjZTU3YWY0MTczZGMwMGZkNA" }
+    }
+    result {
+      immediate { http_status: 403 details: "" }
+      body { exact: "Access forbidden - missing client IP.\n" }
+      log { regex: ".*Access forbidden - missing client IP.$" }
+    }
+  }
+}
+# Spoofed valid IP on the left with non-IP in the client IP position, forbidden request.
+test {
+  name: "SpoofedLeftIpWithInvalidClientIpHop"
+  request_headers {
+    input {
+      header { key: "X-Forwarded-For" value: "127.0.0.1,<not-an-ip>,35.191.0.1" }
+      header { key: ":path" value: "/somepage/otherpage" }
+      header { key: "Cookie" value: "SomeCookie=SomeValue; Authorization=MTI3LjAuMC4xLDE3MzU3MDA0MDAwMDAwMDAwMDA.MThmNzliYzBhMzA3YzhiMmI4OTFiMTQ0NzNhMmFhNjljYWVkNGVmMzYwY2NiNTRjZTU3YWY0MTczZGMwMGZkNA" }
+    }
+    result {
+      immediate { http_status: 403 details: "" }
+      body { exact: "Access forbidden - missing client IP.\n" }
+      log { regex: ".*Access forbidden - missing client IP.$" }
+    }
+  }
+}

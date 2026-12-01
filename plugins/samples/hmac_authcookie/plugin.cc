@@ -17,7 +17,9 @@
 #include <openssl/mem.h>
 
 #include <string>
+#include <vector>
 
+#include "absl/strings/ascii.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_split.h"
 #include "absl/time/clock.h"
@@ -123,12 +125,24 @@ class MyHttpContext : public Context {
   }
 
   // Try to get the client IP from the X-Forwarded-For header.
+  // Google Cloud Load Balancers append "<client-ip>,<load-balancer-ip>" to
+  // X-Forwarded-For, so the client IP observed by the load balancer is the
+  // second-to-last entry. Earlier entries may be client-supplied and must not
+  // be trusted.
   std::optional<std::string> getClientIp() {
-    const std::string ips = getRequestHeader("X-Forwarded-For")->toString();
-    for (absl::string_view ip : absl::StrSplit(ips, ',')) {
-      if (re2::RE2::FullMatch(ip, *root_->ip_match)) {
-        return std::string(ip);
-      }
+    const auto xff_header = getRequestHeader("X-Forwarded-For");
+    if (!xff_header) {
+      return std::nullopt;
+    }
+    const std::string xff = xff_header->toString();
+    const std::vector<absl::string_view> ips = absl::StrSplit(xff, ',');
+    if (ips.size() < 2 || absl::StripAsciiWhitespace(ips.back()).empty()) {
+      return std::nullopt;
+    }
+    const absl::string_view client_ip =
+        absl::StripAsciiWhitespace(ips[ips.size() - 2]);
+    if (re2::RE2::FullMatch(client_ip, *root_->ip_match)) {
+      return std::string(client_ip);
     }
 
     return std::nullopt;
