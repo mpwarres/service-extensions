@@ -22,6 +22,8 @@ from typing import Iterator, Callable, Any, Mapping
 import urllib.request
 import ssl
 
+from envoy.config.core.v3 import address_pb2
+from envoy.config.core.v3 import base_pb2
 from envoy.service.auth.v3 import external_auth_pb2 as auth_pb2
 from envoy.service.auth.v3 import external_auth_pb2_grpc as auth_pb2_grpc
 from envoy.service.auth.v3 import attribute_context_pb2 as attr_pb2
@@ -138,17 +140,63 @@ def make_request(stub: auth_pb2_grpc.AuthorizationStub, request: auth_pb2.CheckR
         raise NoResponseError(f"Request failed: {e}")
 
 
-def create_request_with_xff(xff_value: str) -> auth_pb2.CheckRequest:
-    """Helper to create a request with X-Forwarded-For header."""
+def create_request_with_xff(
+    xff_value: str | None = None,
+    source_ip: str | None = None,
+) -> auth_pb2.CheckRequest:
+    """Helper to create a CheckRequest with optional X-Forwarded-For and source IP."""
+    headers = {'x-forwarded-for': xff_value} if xff_value is not None else {}
+    attrs_kwargs: dict[str, Any] = {
+        'request': attr_pb2.AttributeContext.Request(
+            http=attr_pb2.AttributeContext.HttpRequest(headers=headers)
+        )
+    }
+    if source_ip is not None:
+        attrs_kwargs['source'] = attr_pb2.AttributeContext.Peer(
+            address=address_pb2.Address(
+                socket_address=address_pb2.SocketAddress(address=source_ip)
+            )
+        )
+    return auth_pb2.CheckRequest(attributes=attr_pb2.AttributeContext(**attrs_kwargs))
+
+
+def create_request_with_header_map(
+    headers: list[tuple[str, bytes]],
+) -> auth_pb2.CheckRequest:
+    """Helper to create a CheckRequest using Envoy's raw header_map."""
     return auth_pb2.CheckRequest(
         attributes=attr_pb2.AttributeContext(
             request=attr_pb2.AttributeContext.Request(
                 http=attr_pb2.AttributeContext.HttpRequest(
-                    headers={'x-forwarded-for': xff_value}
+                    header_map=base_pb2.HeaderMap(
+                        headers=[
+                            base_pb2.HeaderValue(key=k, raw_value=v)
+                            for k, v in headers
+                        ]
+                    )
                 )
             )
         )
     )
+
+
+def _assert_denied(response: auth_pb2.CheckResponse) -> None:
+    assert response.HasField('denied_response')
+    assert response.denied_response.status.code == http_status_pb2.StatusCode.Forbidden
+    denied_headers = {
+        header.header.key: header.header.value
+        for header in response.denied_response.headers
+    }
+    assert denied_headers.get('x-client-ip-allowed') == 'false'
+
+
+def _assert_allowed(response: auth_pb2.CheckResponse) -> None:
+    assert response.HasField('ok_response')
+    ok_headers = {
+        header.header.key: header.header.value
+        for header in response.ok_response.headers
+    }
+    assert ok_headers.get('x-client-ip-allowed') == 'true'
 
 
 class TestBlockIPServer(object):
@@ -159,63 +207,135 @@ class TestBlockIPServer(object):
         """Test that requests from blocked IPs are denied."""
         with get_plaintext_channel(server) as channel:
             stub = auth_pb2_grpc.AuthorizationStub(channel)
-            
-            request = create_request_with_xff('10.0.0.1, 192.168.1.1')
-            response = make_request(stub, request)
 
-            assert response.HasField('denied_response')
-            assert response.denied_response.status.code == http_status_pb2.StatusCode.Forbidden
-            denied_headers = {header.header.key: header.header.value for header in response.denied_response.headers}
-            assert denied_headers.get('x-client-ip-allowed') == 'false'
+            request = create_request_with_xff('10.0.0.1')
+            _assert_denied(make_request(stub, request))
 
     @pytest.mark.parametrize('server', [_local_test_args], indirect=True)
-    def test_ip_allowed(self, server: CalloutServerTest) -> None:
+    @pytest.mark.parametrize(
+        'xff',
+        [
+            '8.8.8.8, 10.0.0.5',
+            '192.168.1.1, 8.8.8.8, 10.0.0.1',
+        ],
+    )
+    def test_xff_spoofing_denied(self, server: CalloutServerTest, xff: str) -> None:
+        """Test that prepending fake allowed IPs in X-Forwarded-For cannot bypass the denylist."""
+        with get_plaintext_channel(server) as channel:
+            stub = auth_pb2_grpc.AuthorizationStub(channel)
+
+            request = create_request_with_xff(xff)
+            _assert_denied(make_request(stub, request))
+
+    @pytest.mark.parametrize('server', [_local_test_args], indirect=True)
+    @pytest.mark.parametrize(
+        'xff',
+        [
+            '192.168.1.1',
+            '10.0.0.1, 192.168.1.1',
+        ],
+    )
+    def test_ip_allowed(self, server: CalloutServerTest, xff: str) -> None:
         """Test that requests from allowed IPs are permitted."""
         with get_plaintext_channel(server) as channel:
             stub = auth_pb2_grpc.AuthorizationStub(channel)
-            
-            request = create_request_with_xff('192.168.1.1, 10.0.0.1')
-            response = make_request(stub, request)
 
-            assert response.HasField('ok_response')
-            ok_headers = {header.header.key: header.header.value for header in response.ok_response.headers}
-            assert ok_headers.get('x-client-ip-allowed') == 'true'
+            request = create_request_with_xff(xff)
+            _assert_allowed(make_request(stub, request))
+
+    @pytest.mark.parametrize('server', [_local_test_args], indirect=True)
+    def test_source_address_preferred_over_spoofed_xff(
+        self, server: CalloutServerTest
+    ) -> None:
+        """Test that Envoy-populated attributes.source.address takes precedence over XFF."""
+        with get_plaintext_channel(server) as channel:
+            stub = auth_pb2_grpc.AuthorizationStub(channel)
+
+            spoofed_req = create_request_with_xff(
+                xff_value='8.8.8.8', source_ip='10.0.0.5'
+            )
+            _assert_denied(make_request(stub, spoofed_req))
+
+            allowed_req = create_request_with_xff(
+                xff_value=None, source_ip='192.168.1.1'
+            )
+            _assert_allowed(make_request(stub, allowed_req))
+
+    @pytest.mark.parametrize('server', [_local_test_args], indirect=True)
+    def test_ipv4_mapped_ipv6_handling(self, server: CalloutServerTest) -> None:
+        """Test that IPv4-mapped IPv6 addresses are unwrapped before denylist checks."""
+        with get_plaintext_channel(server) as channel:
+            stub = auth_pb2_grpc.AuthorizationStub(channel)
+
+            _assert_denied(
+                make_request(stub, create_request_with_xff('::ffff:10.0.0.5'))
+            )
+            _assert_denied(
+                make_request(stub, create_request_with_xff('8.8.8.8, ::ffff:10.0.0.5'))
+            )
+            _assert_denied(
+                make_request(
+                    stub,
+                    create_request_with_xff(
+                        xff_value='8.8.8.8', source_ip='::ffff:10.0.0.5'
+                    ),
+                )
+            )
+            _assert_allowed(
+                make_request(stub, create_request_with_xff('::ffff:192.168.1.1'))
+            )
+            _assert_allowed(
+                make_request(stub, create_request_with_xff('2001:db8::1'))
+            )
+
+    @pytest.mark.parametrize('server', [_local_test_args], indirect=True)
+    def test_header_map_multiple_xff_and_invalid_utf8(
+        self, server: CalloutServerTest
+    ) -> None:
+        """Test header_map extraction with multiple XFF headers and malformed UTF-8."""
+        with get_plaintext_channel(server) as channel:
+            stub = auth_pb2_grpc.AuthorizationStub(channel)
+
+            multi_header_req = create_request_with_header_map([
+                ('x-forwarded-for', b'8.8.8.8'),
+                ('x-forwarded-for', b'10.0.0.5'),
+            ])
+            _assert_denied(make_request(stub, multi_header_req))
+
+            invalid_utf8_req = create_request_with_header_map([
+                ('x-forwarded-for', b'\xff\xfe'),
+            ])
+            _assert_denied(make_request(stub, invalid_utf8_req))
 
     @pytest.mark.parametrize('server', [_local_test_args], indirect=True)
     def test_missing_x_forwarded_for(self, server: CalloutServerTest) -> None:
-        """Test that requests without x-forwarded-for header are denied."""
+        """Test that requests without x-forwarded-for header or source address are denied."""
         with get_plaintext_channel(server) as channel:
             stub = auth_pb2_grpc.AuthorizationStub(channel)
-            
-            request = auth_pb2.CheckRequest(
-                attributes=attr_pb2.AttributeContext(
-                    request=attr_pb2.AttributeContext.Request(
-                        http=attr_pb2.AttributeContext.HttpRequest(
-                            headers={}
-                        )
-                    )
-                )
-            )
-            response = make_request(stub, request)
 
-            assert response.HasField('denied_response')
-            assert response.denied_response.status.code == http_status_pb2.StatusCode.Forbidden
-            denied_headers = {header.header.key: header.header.value for header in response.denied_response.headers}
-            assert denied_headers.get('x-client-ip-allowed') == 'false'
+            request = create_request_with_xff(xff_value=None)
+            _assert_denied(make_request(stub, request))
 
     @pytest.mark.parametrize('server', [_local_test_args], indirect=True)
-    def test_invalid_ip(self, server: CalloutServerTest) -> None:
-        """Test that requests with invalid IPs are denied."""
+    @pytest.mark.parametrize(
+        'xff',
+        [
+            'invalid-ip-address',
+            '8.8.8.8, invalid-ip-address',
+            '',
+            '   ',
+            '10.0.0.5, ',
+        ],
+    )
+    def test_invalid_or_malformed_ip(
+        self, server: CalloutServerTest, xff: str
+    ) -> None:
+        """Test that requests with invalid or malformed XFF headers are denied."""
         with get_plaintext_channel(server) as channel:
             stub = auth_pb2_grpc.AuthorizationStub(channel)
-            
-            request = create_request_with_xff('invalid-ip-address')
-            response = make_request(stub, request)
 
-            assert response.HasField('denied_response')
-            assert response.denied_response.status.code == http_status_pb2.StatusCode.Forbidden
-            denied_headers = {header.header.key: header.header.value for header in response.denied_response.headers}
-            assert denied_headers.get('x-client-ip-allowed') == 'false'
+            request = create_request_with_xff(xff)
+            _assert_denied(make_request(stub, request))
 
     @pytest.mark.parametrize('server', [_local_test_args], indirect=True)
     def test_basic_server_health_check(self, server: CalloutServerTest) -> None:
@@ -225,6 +345,50 @@ class TestBlockIPServer(object):
             f'http://{_addr_to_str(server.health_check_address)}')
         assert not response.read()
         assert response.getcode() == 200
+
+
+_trusted_proxy_hops_args: dict = {
+    "kwargs": default_kwargs | {
+        'trusted_proxy_hops': 1,
+    },
+    "test_class": CalloutServerTest,
+}
+
+
+class TestBlockIPServerWithTrustedProxyHops(object):
+    """Test IP blocking behind a load balancer appending its own IP (e.g. Cloud External ALB)."""
+
+    @pytest.mark.parametrize('server', [_trusted_proxy_hops_args], indirect=True)
+    def test_trusted_proxy_hops_extraction(self, server: CalloutServerTest) -> None:
+        """Test skipping trusted proxy hops from the right of X-Forwarded-For."""
+        with get_plaintext_channel(server) as channel:
+            stub = auth_pb2_grpc.AuthorizationStub(channel)
+
+            # Spoofed leftmost IP + blocked client IP + trusted LB IP -> denied
+            _assert_denied(
+                make_request(
+                    stub,
+                    create_request_with_xff(
+                        '8.8.8.8, 10.0.0.5, 34.117.59.81',
+                        source_ip='34.117.59.81',
+                    ),
+                )
+            )
+            # Allowed client IP + trusted LB IP -> allowed
+            _assert_allowed(
+                make_request(
+                    stub, create_request_with_xff('192.168.1.1, 34.117.59.81')
+                )
+            )
+            # Fewer XFF entries than required -> fail closed (denied)
+            _assert_denied(
+                make_request(stub, create_request_with_xff('34.117.59.81'))
+            )
+
+    def test_negative_trusted_proxy_hops_raises(self) -> None:
+        """Test that negative trusted_proxy_hops is rejected."""
+        with pytest.raises(ValueError):
+            CalloutServerTest(trusted_proxy_hops=-1)
 
 
 _secure_test_args: dict = {
